@@ -12,6 +12,10 @@ resume 端点根据 task_type 自动选择对应的 Pipeline。
 """
 
 import asyncio
+import hashlib
+import hmac
+import time
+from urllib.parse import urlsplit
 import base64
 import json
 import logging
@@ -29,7 +33,7 @@ from typing import Dict, List, Optional, Union
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 
 from core.config import get_api_key, set_api_key, delete_api_key, get_api_key_source, get_working_dir, AVAILABLE_VOICES, DURATION_FRAME_MAP, get_workspaces, add_workspace, remove_workspace, set_active_workspace, get_active_workspace, REGRESSION_WORKING_DIR_ENV, get_watermark_config, set_watermark_config, WATERMARK_PROMO_TEXT_ZH, WATERMARK_PROMO_TEXT_EN
 from core.pipelines import (
@@ -187,6 +191,8 @@ def _find_dir_name(task_id: str) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not _auth_ready():
+        raise RuntimeError("Set VIDEO_APP_PASSWORD (12+ chars) and VIDEO_APP_SECRET (32+ chars) before starting the public server.")
     os.makedirs(get_working_dir(), exist_ok=True)
     upload_dir = os.path.join(get_working_dir(), "uploads")
     os.makedirs(upload_dir, exist_ok=True)
@@ -221,7 +227,83 @@ async def lifespan(app: FastAPI):
     yield
 
 
+
 app = FastAPI(title="Agnes Video Generator", lifespan=lifespan)
+
+# Private single-owner access. Configure both values in the host's private
+# environment settings. Never store either secret in this public repository.
+_AUTH_PASSWORD = os.environ.get("VIDEO_APP_PASSWORD", "")
+_AUTH_SECRET = os.environ.get("VIDEO_APP_SECRET", "")
+_AUTH_COOKIE = "video_app_session"
+_AUTH_SESSION_SECONDS = 7 * 24 * 60 * 60
+
+
+def _auth_ready() -> bool:
+    return len(_AUTH_PASSWORD) >= 12 and len(_AUTH_SECRET) >= 32
+
+
+def _make_session_token() -> str:
+    issued = str(int(time.time()))
+    signature = hmac.new(_AUTH_SECRET.encode(), issued.encode(), hashlib.sha256).hexdigest()
+    return issued + "." + signature
+
+
+def _valid_session(token: str) -> bool:
+    if not _auth_ready() or not token or "." not in token:
+        return False
+    issued, signature = token.split(".", 1)
+    if not issued.isdigit():
+        return False
+    age = int(time.time()) - int(issued)
+    if age < 0 or age > _AUTH_SESSION_SECONDS:
+        return False
+    expected = hmac.new(_AUTH_SECRET.encode(), issued.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
+@app.middleware("http")
+async def require_private_login(request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in ("/api/auth/login", "/api/auth/status"):
+        if not _valid_session(request.cookies.get(_AUTH_COOKIE, "")):
+            return JSONResponse({"detail": "Login required"}, status_code=401)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if not origin or urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower():
+                return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
+    return await call_next(request)
+
+
+@app.post("/api/auth/login")
+async def private_login(request):
+    if not _auth_ready():
+        raise HTTPException(status_code=503, detail="Server login is not configured securely")
+    try:
+        payload = await request.json()
+        supplied = payload.get("password", "")
+    except Exception:
+        supplied = ""
+    if not isinstance(supplied, str) or not hmac.compare_digest(supplied, _AUTH_PASSWORD):
+        raise HTTPException(status_code=401, detail="Incorrect password")
+    response = JSONResponse({"ok": True})
+    response.set_cookie(
+        key=_AUTH_COOKIE, value=_make_session_token(),
+        max_age=_AUTH_SESSION_SECONDS, httponly=True, secure=True,
+        samesite="strict", path="/",
+    )
+    return response
+
+
+@app.get("/api/auth/status")
+async def private_auth_status(request):
+    return {"authenticated": _valid_session(request.cookies.get(_AUTH_COOKIE, ""))}
+
+
+@app.post("/api/auth/logout")
+async def private_logout():
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(_AUTH_COOKIE, path="/", secure=True, httponly=True, samesite="strict")
+    return response
 
 def get_upload_dir() -> str:
     """返回当前激活工作目录下的 uploads 子目录。"""
@@ -235,6 +317,13 @@ def get_upload_dir() -> str:
 
 @app.websocket("/ws/{task_id}")
 async def websocket_endpoint(websocket: WebSocket, task_id: str):
+    if not _valid_session(websocket.cookies.get(_AUTH_COOKIE, "")):
+        await websocket.close(code=1008, reason="Login required")
+        return
+    origin = websocket.headers.get("origin", "")
+    if not origin or urlsplit(origin).netloc.lower() != websocket.headers.get("host", "").lower():
+        await websocket.close(code=1008, reason="Invalid origin")
+        return
     await websocket.accept()
     logger.info(f"[WS] Client connected for task {task_id}")
 
@@ -281,7 +370,50 @@ if os.path.exists(static_dir):
 async def root():
     index_path = os.path.join(os.path.dirname(__file__), "static", "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path)
+        with open(index_path, "r", encoding="utf-8") as f:
+            page = f.read()
+        gate = r"""
+<div id="private-login-gate" style="display:none;position:fixed;inset:0;z-index:99999;background:#f8fafc;align-items:center;justify-content:center;padding:24px;font-family:Arial,sans-serif">
+  <form id="private-login-form" style="width:100%;max-width:360px;background:white;border:1px solid #e5e7eb;border-radius:16px;padding:28px;box-shadow:0 10px 35px #0001">
+    <h2 style="font-size:22px;font-weight:700;margin:0 0 8px;color:#111827">Private Video Studio</h2>
+    <p style="color:#6b7280;font-size:14px;margin:0 0 22px">Enter your private access password to continue.</p>
+    <input id="private-login-password" type="password" autocomplete="current-password" required placeholder="Access password" style="box-sizing:border-box;width:100%;padding:13px;border:1px solid #d1d5db;border-radius:9px;margin-bottom:12px">
+    <button type="submit" style="width:100%;padding:13px;background:#16a34a;color:white;border:0;border-radius:9px;font-weight:700">Log in</button>
+    <p id="private-login-error" role="alert" style="color:#dc2626;font-size:13px;margin:12px 0 0"></p>
+  </form>
+</div>
+<script>
+(async function(){
+  const gate=document.getElementById('private-login-gate');
+  const form=document.getElementById('private-login-form');
+  const input=document.getElementById('private-login-password');
+  const error=document.getElementById('private-login-error');
+  async function status(){
+    try { const r=await fetch('/api/auth/status',{credentials:'same-origin'}); return r.ok && (await r.json()).authenticated; }
+    catch(e){ return false; }
+  }
+  const loggedIn=await status();
+  if(!loggedIn) gate.style.display='flex';
+  form.addEventListener('submit',async function(e){
+    e.preventDefault(); error.textContent='';
+    try {
+      const r=await fetch('/api/auth/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:input.value})});
+      if(!r.ok){ const d=await r.json().catch(()=>({})); error.textContent=d.detail||'Login failed'; return; }
+      location.reload();
+    } catch(e){ error.textContent='Network error. Please try again.'; }
+  });
+  if(loggedIn){
+    const logout=document.createElement('button');
+    logout.textContent='Log out'; logout.type='button';
+    logout.style.cssText='position:fixed;right:14px;bottom:14px;z-index:99998;padding:9px 13px;background:#111827;color:white;border:0;border-radius:8px';
+    logout.onclick=async()=>{await fetch('/api/auth/logout',{method:'POST',credentials:'same-origin'});location.reload();};
+    document.body.appendChild(logout);
+  }
+})();
+</script>
+"""
+        page = page.replace("</body>", gate + "</body>")
+        return HTMLResponse(page)
     return {"message": "Agnes Video Generator API"}
 
 
