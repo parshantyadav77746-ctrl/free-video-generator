@@ -31,7 +31,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Dict, List, Optional, Union
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, UploadFile, File, Form, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 
@@ -278,7 +278,7 @@ _LOGIN_FAILURES: Dict[str, List[float]] = {}
 
 
 @app.post("/api/auth/login")
-async def private_login(request):
+async def private_login(request: Request):
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
     recent = [stamp for stamp in _LOGIN_FAILURES.get(client_ip, []) if now - stamp < 300]
@@ -306,7 +306,7 @@ async def private_login(request):
 
 
 @app.get("/api/auth/status")
-async def private_auth_status(request):
+async def private_auth_status(request: Request):
     return {"authenticated": _valid_session(request.cookies.get(_AUTH_COOKIE, ""))}
 
 
