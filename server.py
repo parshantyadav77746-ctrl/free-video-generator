@@ -274,8 +274,17 @@ async def require_private_login(request, call_next):
     return await call_next(request)
 
 
+_LOGIN_FAILURES: Dict[str, List[float]] = {}
+
+
 @app.post("/api/auth/login")
 async def private_login(request):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    recent = [stamp for stamp in _LOGIN_FAILURES.get(client_ip, []) if now - stamp < 300]
+    _LOGIN_FAILURES[client_ip] = recent
+    if len(recent) >= 5:
+        raise HTTPException(status_code=429, detail="Too many login attempts. Try again in five minutes.")
     if not _auth_ready():
         raise HTTPException(status_code=503, detail="Server login is not configured securely")
     try:
@@ -284,7 +293,9 @@ async def private_login(request):
     except Exception:
         supplied = ""
     if not isinstance(supplied, str) or not hmac.compare_digest(supplied, _AUTH_PASSWORD):
+        _LOGIN_FAILURES[client_ip] = recent + [now]
         raise HTTPException(status_code=401, detail="Incorrect password")
+    _LOGIN_FAILURES.pop(client_ip, None)
     response = JSONResponse({"ok": True})
     response.set_cookie(
         key=_AUTH_COOKIE, value=_make_session_token(),
