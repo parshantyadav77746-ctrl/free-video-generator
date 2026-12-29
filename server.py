@@ -279,6 +279,9 @@ _LOGIN_FAILURES: Dict[str, List[float]] = {}
 
 @app.post("/api/auth/login")
 async def private_login(request: Request):
+    origin = request.headers.get("origin")
+    if not origin or urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower():
+        raise HTTPException(status_code=403, detail="Invalid request origin")
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
     recent = [stamp for stamp in _LOGIN_FAILURES.get(client_ip, []) if now - stamp < 300]
