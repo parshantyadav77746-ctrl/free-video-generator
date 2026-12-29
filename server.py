@@ -18,6 +18,7 @@ import logging
 import os
 import platform
 import re
+import requests
 import shutil
 import signal
 import subprocess
@@ -342,29 +343,57 @@ async def save_watermark_config(enabled: bool = Form(False)):
 
 
 # ═══════════════════════════════════════════════════
-# 创意词设计（Agnes Chat API）
+# 创意词设计（优先 OpenAI，未配置时回退 Agnes）
 # ═══════════════════════════════════════════════════
 
 
 @app.post("/api/ideas/generate")
 async def generate_ideas(keyword: str = Form(...)):
-    """使用 Agnes LLM 根据关键词生成创意概念和视觉风格建议。"""
-    api_key = get_api_key()
-    if not api_key:
-        raise HTTPException(status_code=400, detail="请先配置 API Key")
-    client = AgnesChatAPI(api_key)
+    """Generate a video concept and visual style with OpenAI, or Agnes as fallback."""
     system_prompt = (
-        "你是一个专业的视频创意策划师。用户会给你一个关键词，请你输出一个 JSON 对象，"
-        "包含两个字段：concept（创意概念描述，一段 80-150 字的中文描述）和 style（视觉风格描述，一段 60-120 字的中文描述）。"
-        "只用 JSON 格式回复，不要有其他文字。"
+        "You are a professional video creative strategist. Return only a JSON object "
+        'with "concept" (an 80-150 word creative concept) and "style" '
+        '(a 60-120 word visual style description). Use the same language as the keyword.'
     )
-    user_prompt = f"请根据关键词「{keyword}」生成创意概念和视觉风格建议。"
+    user_prompt = f"Create a video concept and visual style for this keyword: {keyword}"
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
     try:
-        result = client.chat_json(system_prompt, user_prompt, max_tokens=2048)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"AI 生成失败: {str(e)}")
+        if openai_key:
+            response = requests.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
+                json={
+                    "model": os.environ.get("OPENAI_MODEL", "gpt-4.1-mini"),
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "max_tokens": 1200,
+                    "temperature": 0.7,
+                },
+                timeout=60,
+            )
+            if not response.ok:
+                logger.error("[OpenAI] ideas request failed: %s", response.status_code)
+                raise HTTPException(
+                    status_code=502,
+                    detail="OpenAI request failed. Check API key, model access, and billing.",
+                )
+            result = json.loads(response.json()["choices"][0]["message"]["content"])
+        else:
+            api_key = get_api_key()
+            if not api_key:
+                raise HTTPException(status_code=400, detail="Configure OPENAI_API_KEY or Agnes API key.")
+            result = AgnesChatAPI(api_key).chat_json(system_prompt, user_prompt, max_tokens=2048)
+    except HTTPException:
+        raise
+    except (requests.RequestException, KeyError, IndexError, ValueError, TypeError):
+        logger.exception("AI idea generation failed")
+        raise HTTPException(status_code=502, detail="AI idea generation failed. Check server logs.")
     return {
         "ok": True,
+        "provider": "openai" if openai_key else "agnes",
         "concept": result.get("concept", ""),
         "style": result.get("style", ""),
     }
@@ -1542,7 +1571,7 @@ async def cleanup_regression():
 if __name__ == "__main__":
     import uvicorn
 
-    config = uvicorn.Config(app, host="0.0.0.0", port=8765, log_level="info")
+    config = uvicorn.Config(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8765")), log_level="info")
     server = uvicorn.Server(config)
 
     original_handle_exit = server.handle_exit
