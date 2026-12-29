@@ -228,7 +228,7 @@ async def lifespan(app: FastAPI):
 
 
 
-app = FastAPI(title="Agnes Video Generator", lifespan=lifespan)
+app = FastAPI(title="Agnes Video Generator", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 # Private single-owner access. Configure both values in the host's private
 # environment settings. Never store either secret in this public repository.
@@ -1685,7 +1685,7 @@ async def cleanup_regression():
 if __name__ == "__main__":
     import uvicorn
 
-    config = uvicorn.Config(app, host="0.0.0.0", port=8765, log_level="info")
+    config = uvicorn.Config(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8765")), log_level="info")
     server = uvicorn.Server(config)
 
     original_handle_exit = server.handle_exit
